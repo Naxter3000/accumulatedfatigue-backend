@@ -1,0 +1,17 @@
+{
+  "name": "accumulatedfatigue-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Backend for the Accumulated Fatigue newsletter: signups, sending, tracking, archive and admin stats.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "pg": "^8.13.0"
+  }
+}
