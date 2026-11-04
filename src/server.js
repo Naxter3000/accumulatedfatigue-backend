@@ -16,6 +16,7 @@
 //   BLUESKY_HANDLE, BLUESKY_APP_PASSWORD
 //   IMPORT_TOKEN           one-time token for the data import (remove afterwards)
 //   ALERT_EMAIL            where the "issue didn't go out" alert goes
+//   BUFFER_API_KEY         Buffer API key, used to post each issue to X
 
 import http from "node:http";
 import crypto from "node:crypto";
@@ -24,6 +25,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { postToBluesky, titleAndHighlight, extraTag, decode } from "./bluesky.js";
+import { postToX } from "./xpost.js";
 
 const env = (k, d = "") => (process.env[k] ?? d).trim();
 const PORT = Number(process.env.PORT || 10000);
@@ -549,6 +551,7 @@ async function sendNewsletter(req, res) {
 
   // Bluesky post runs in the background so it never affects the send.
   postToBluesky(pool, editionDate).then((r) => console.log("bluesky:", JSON.stringify(r.body))).catch((e) => console.error("bluesky:", e.message));
+  postToX(pool, editionDate).then((r) => console.log("x:", JSON.stringify(r.body))).catch((e) => console.error("x:", e.message));
 
   return send(res, 200, { sent: sentCount, total: subs.length, edition_date: editionDate, skipped_invalid: skippedInvalid, failures });
 }
@@ -559,6 +562,15 @@ async function postBlueskyRoute(req, res) {
   const date = body.date ?? new Date().toISOString().slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return send(res, 400, { error: "bad_date" });
   const r = await postToBluesky(pool, date, { dryRun: !!body.dry_run, force: !!body.force });
+  return send(res, r.status, r.body);
+}
+
+async function postXRoute(req, res) {
+  if (!hasSecret(req, "x-send-secret", "SEND_SECRET")) return send(res, 401, { error: "unauthorized" });
+  const body = parseJson(await readBody(req)) ?? {};
+  const date = body.date ?? new Date().toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return send(res, 400, { error: "bad_date" });
+  const r = await postToX(pool, date, { dryRun: !!body.dry_run, force: !!body.force });
   return send(res, r.status, r.body);
 }
 
@@ -621,7 +633,7 @@ async function xScoop(req, res) {
 async function sendStatus(req, res) {
   if (!hasSecret(req, "x-send-secret", "SEND_SECRET")) return send(res, 401, { error: "unauthorized" });
   const { rows } = await q(
-    "select edition_date, subject, recipient_count, sent_at, bluesky_uri, bluesky_error from accumulatedfatigue.editions order by edition_date desc limit 3",
+    "select edition_date, subject, recipient_count, sent_at, bluesky_uri, bluesky_error, x_post_id, x_posted_at, x_error from accumulatedfatigue.editions order by edition_date desc limit 3",
   );
   return send(res, 200, rows);
 }
@@ -708,6 +720,7 @@ const routes = {
   "/functions/v1/resend-admin": { POST: resendAdmin },
   "/functions/v1/archive": { GET: archive },
   "/functions/v1/post-bluesky": { POST: postBlueskyRoute },
+  "/functions/v1/post-x": { POST: postXRoute },
   "/functions/v1/track": { POST: track },
   "/functions/v1/send-newsletter": { POST: sendNewsletter },
   "/rest/v1/rpc/get_newsletter_stats": { POST: stats, GET: stats },
