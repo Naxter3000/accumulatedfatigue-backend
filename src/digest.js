@@ -43,6 +43,12 @@ export const DEFAULT_FEEDS = [
   ["Tour-Magazin", ["https://www.tour-magazin.de/feed/", "https://www.tour-magazin.de/profi-radsport/"]],
 ];
 
+// Shopping and deal posts are not news. Drop them by address first, then by obvious title words.
+const JUNK_URL = /\/(deals?|products?|reviews?|buying-guides?|cycling-kit-accessories|cycling-tech-components|best-[a-z0-9-]+|advice|sponsored|shop)\//i;
+const JUNK_TITLE = /black friday|cyber monday|\d+ ?% off|percent off|price drop|on sale\b|discount code|gift guide|buying guide/i;
+const isJunk = (i) => JUNK_URL.test(i.url) || JUNK_TITLE.test(i.title);
+const clip = (t, n = 130) => (t.length > n ? t.slice(0, n - 1).trimEnd() + "\u2026" : t);
+
 const UA = "Mozilla/5.0 (compatible; AccumulatedFatigueBot/1.0; +https://accumulatedfatigue.com)";
 
 // ---------- parsing ----------
@@ -137,7 +143,7 @@ async function getText(url, deadline, fetchImpl) {
 }
 
 // Tries each candidate URL in order. A candidate may be a feed, or a page that links to one.
-async function readOutlet(name, urls, useFilter, hours, deadline, fetchImpl) {
+async function readOutlet(name, urls, useFilter, hours, deadline, fetchImpl, max = 8) {
   const attempts = [];
   const cutoff = Date.now() - hours * 3600 * 1000;
   for (const url of urls) {
@@ -153,11 +159,13 @@ async function readOutlet(name, urls, useFilter, hours, deadline, fetchImpl) {
         if (items.length) {
           attempts.push({ url: u, ok: true, parsed: items.length });
           const recent = items.filter((i) => i.ts === null || i.ts >= cutoff);
+          const newest = items.reduce((m, i) => (i.ts !== null && i.ts > m ? i.ts : m), 0) || null;
           const kept = (useFilter ? recent.filter((i) => CYCLING.test(i.title) || CYCLING.test(i.url)) : recent)
+            .filter((i) => !isJunk(i))
             .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
           const seen = new Set();
           const unique = kept.filter((i) => (seen.has(i.url) ? false : seen.add(i.url)));
-          return { name, status: "ok", feed: u, parsed: items.length, items: unique.slice(0, 15), attempts };
+          return { name, status: "ok", feed: u, parsed: items.length, newest, items: unique.slice(0, max).map((i) => ({ ...i, title: clip(i.title) })), attempts };
         }
         // A real feed with no items right now is a good answer ("nothing new"), not a failure.
         if (/<(rss|feed|rdf:rdf|channel)\b/i.test(body.slice(0, 3000)) && !/<html\b/i.test(body.slice(0, 500))) {
@@ -200,12 +208,12 @@ async function loadFeedList(pool) {
   return list;
 }
 
-export async function runDigest(pool, { hours = 24, fetchImpl = fetch, budgetMs = 38000 } = {}) {
+export async function runDigest(pool, { hours = 24, max = 8, fetchImpl = fetch, budgetMs = 38000 } = {}) {
   const deadline = Date.now() + budgetMs;
   const list = await loadFeedList(pool);
   const jobs = [...list.entries()]
     .filter(([name]) => OUTLET_NAMES.includes(name))
-    .map(([name, v]) => readOutlet(name, v.urls, v.filter, hours, deadline, fetchImpl));
+    .map(([name, v]) => readOutlet(name, v.urls, v.filter, hours, deadline, fetchImpl, max));
   const results = await Promise.all(jobs);
   const order = new Map(OUTLET_NAMES.map((n, i) => [n, i]));
   results.sort((a, b) => order.get(a.name) - order.get(b.name));
@@ -247,4 +255,25 @@ export function digestSummary(run) {
     generated_at: run.generated_at,
     outlets: Object.fromEntries(run.results.map((r) => [r.name, r.status === "ok" ? { ok: true, items: r.items.length } : { ok: false, error: r.error }])),
   };
+}
+
+// Looks at one address the way the digest would, so feeds can be found and fixed without a redeploy.
+export async function probeUrl(url, fetchImpl = fetch) {
+  if (!isSafeUrl(url)) return { ok: false, error: "unsafe or invalid url" };
+  const deadline = Date.now() + 12000;
+  try {
+    const left = deadline - Date.now();
+    const r = await fetchImpl(url, { redirect: "follow", headers: { "User-Agent": UA, Accept: "*/*" }, signal: AbortSignal.timeout(left) });
+    const body = (await r.text()).slice(0, 2_000_000);
+    const items = parseFeed(body, url);
+    return {
+      ok: r.ok, status: r.status, final_url: r.url, content_type: r.headers.get("content-type"), bytes: body.length,
+      feed_items: items.length, sample: items.slice(0, 3).map((i) => ({ ...i, when: i.ts ? new Date(i.ts).toISOString() : null })),
+      feed_links: findFeedLinks(body, url),
+      rss_like_links: [...new Set([...body.matchAll(/href=["']([^"']*(?:rss|feed|atom|sitemap)[^"']*)["']/gi)].map((m) => { try { return new URL(m[1], url).toString(); } catch { return null; } }).filter(Boolean))].slice(0, 12),
+      head: body.slice(0, 300).replace(/\s+/g, " "),
+    };
+  } catch (e) {
+    return { ok: false, error: String(e.message || e).slice(0, 120), cause: e.cause ? String(e.cause.code || e.cause.message || e.cause).slice(0, 80) : undefined };
+  }
 }

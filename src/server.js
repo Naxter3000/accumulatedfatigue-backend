@@ -27,7 +27,7 @@ import pg from "pg";
 import { postToBluesky, titleAndHighlight, extraTag, decode } from "./bluesky.js";
 import { postToX } from "./xpost.js";
 import { renderEmail, OUTLET_NAMES } from "./render.js";
-import { ensureDigestTables, runDigest, formatDigest, digestSummary, isSafeUrl, DEFAULT_FEEDS } from "./digest.js";
+import { ensureDigestTables, runDigest, formatDigest, digestSummary, isSafeUrl, probeUrl, DEFAULT_FEEDS } from "./digest.js";
 
 const env = (k, d = "") => (process.env[k] ?? d).trim();
 const PORT = Number(process.env.PORT || 10000);
@@ -600,7 +600,8 @@ async function autoOutletChecks(editionDate, content) {
 async function digestRoute(req, res, url) {
   if (!hasSecret(req, "x-send-secret", "SEND_SECRET")) return send(res, 401, { error: "unauthorized" });
   const hours = Math.min(72, Math.max(1, Number(url.searchParams.get("hours")) || 24));
-  const run = await runDigest(pool, { hours });
+  const max = Math.min(30, Math.max(1, Number(url.searchParams.get("max")) || 8));
+  const run = await runDigest(pool, { hours, max });
   const day = new Date().toISOString().slice(0, 10);
   try {
     await q(
@@ -617,7 +618,7 @@ async function digestRoute(req, res, url) {
   if (url.searchParams.get("debug") === "1") {
     return send(res, 200, {
       generated_at: run.generated_at,
-      outlets: run.results.map((r) => ({ name: r.name, status: r.status, feed: r.feed, parsed: r.parsed, items_in_window: r.items.length, error: r.error, attempts: r.attempts })),
+      outlets: run.results.map((r) => ({ name: r.name, status: r.status, feed: r.feed, parsed: r.parsed, items_in_window: r.items.length, newest: r.newest ? new Date(r.newest).toISOString() : null, error: r.error, attempts: r.attempts })),
     });
   }
   if (url.searchParams.get("format") === "json") return send(res, 200, { ...run, credits });
@@ -650,6 +651,12 @@ async function digestFeedsRoute(req, res) {
     [b.outlet, urls, !!b.use_filter],
   );
   return send(res, 200, { ok: true, outlet: b.outlet, urls });
+}
+
+// Fetches one address and reports what is there (feed items, feed links), for fixing the feed list.
+async function digestProbeRoute(req, res, url) {
+  if (!hasSecret(req, "x-send-secret", "SEND_SECRET")) return send(res, 401, { error: "unauthorized" });
+  return send(res, 200, await probeUrl(url.searchParams.get("url") ?? ""));
 }
 
 // Preview: builds the email from content without sending anything.
@@ -831,6 +838,7 @@ const routes = {
   "/rest/v1/rpc/get_newsletter_stats": { POST: stats, GET: stats },
   "/api/credit-balance": { GET: creditBalance },
   "/api/digest": { GET: digestRoute },
+  "/api/digest-probe": { GET: digestProbeRoute },
   "/api/digest-feeds": { GET: digestFeedsRoute, POST: digestFeedsRoute },
   "/api/render-email": { POST: renderEmailRoute },
   "/api/outlet-checks": { POST: outletChecks },
