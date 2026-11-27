@@ -24,11 +24,12 @@ Small Node service for accumulatedfatigue.com: signups, the daily send, open and
 | `SEND_SECRET` | Shared secret the daily writer sends as `x-send-secret` |
 | `ADMIN_API_SECRET` | Secret for `/functions/v1/resend-admin` |
 | `ALERT_EMAIL` | Where the "issue didn't go out" alert goes |
+| `BUFFER_API_KEY` | Buffer API key, used to post each issue to X |
 | `IMPORT_TOKEN` | One-time token for the data import, remove afterwards |
 
 ## Routes
 
 Same paths as the old Supabase functions, so the website only changes its base URL:
-`/functions/v1/subscribe`, `unsubscribe`, `confirm-subscription`, `admin-subscribers`, `resend-webhook`, `resend-admin`, `archive`, `post-bluesky`, `track`, `send-newsletter`, and `/rest/v1/rpc/get_newsletter_stats`.
+`/functions/v1/subscribe`, `unsubscribe`, `confirm-subscription`, `admin-subscribers`, `resend-webhook`, `resend-admin`, `archive`, `post-bluesky`, `post-x`, `track`, `send-newsletter`, and `/rest/v1/rpc/get_newsletter_stats`.
 
 For the daily writer (header `x-send-secret`): `GET /api/credit-balance`, `POST /api/outlet-checks`, `POST /api/x-scoops`, `GET /api/send-status`, `GET /api/watchdog`.

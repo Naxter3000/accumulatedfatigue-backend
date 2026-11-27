@@ -26,6 +26,8 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { postToBluesky, titleAndHighlight, extraTag, decode } from "./bluesky.js";
 import { postToX } from "./xpost.js";
+import { renderEmail, OUTLET_NAMES } from "./render.js";
+import { ensureDigestTables, runDigest, formatDigest, digestSummary, isSafeUrl, DEFAULT_FEEDS } from "./digest.js";
 
 const env = (k, d = "") => (process.env[k] ?? d).trim();
 const PORT = Number(process.env.PORT || 10000);
@@ -489,8 +491,20 @@ function extractOutletCredits(html) {
 async function sendNewsletter(req, res) {
   if (!hasSecret(req, "x-send-secret", "SEND_SECRET")) return send(res, 401, { error: "Unauthorized" });
   const body = parseJson(await readBody(req));
-  const subject = body?.subject;
-  const html = body?.html;
+  if (body === undefined) return send(res, 400, { error: "invalid_json", hint: "the request body is not valid JSON (check quotes inside text are escaped)" });
+  let subject = body?.subject;
+  let html = body?.html;
+  let content = null;
+  // New way: the writer sends structured content and the backend builds the email.
+  // Old way (subject + html) still works as a fallback.
+  if (body?.content) {
+    const r = renderEmail(body.content);
+    if (r.errors.length) return send(res, 422, { error: "content_invalid", errors: r.errors, warnings: r.warnings });
+    subject = r.subject;
+    html = r.html;
+    content = { checks: body.content.checks, credited: r.credited };
+    if (body.dry_run) return send(res, 200, { dry_run: true, ok: true, subject, html_length: html.length, warnings: r.warnings, credited: r.credited, ...(body.include_html ? { html } : {}) });
+  }
   if (!subject || !html || !String(html).includes("{{UNSUBSCRIBE_URL}}")) {
     return send(res, 400, { error: "subject and html (with a {{UNSUBSCRIBE_URL}} placeholder) are required" });
   }
@@ -548,12 +562,103 @@ async function sendNewsletter(req, res) {
   } catch (e) {
     console.error("logging edition failed:", e.message);
   }
+  if (content) autoOutletChecks(editionDate, content).catch((e) => console.error("outlet checks failed:", e.message));
 
   // Bluesky post runs in the background so it never affects the send.
   postToBluesky(pool, editionDate).then((r) => console.log("bluesky:", JSON.stringify(r.body))).catch((e) => console.error("bluesky:", e.message));
   postToX(pool, editionDate).then((r) => console.log("x:", JSON.stringify(r.body))).catch((e) => console.error("x:", e.message));
 
   return send(res, 200, { sent: sentCount, total: subs.length, edition_date: editionDate, skipped_invalid: skippedInvalid, failures });
+}
+
+// Fills the "which outlets were checked" log without the writer listing all 27 outlets.
+// Credited comes from the Source lines, the rest from today's digest run, with
+// optional corrections from the writer for outlets whose feed failed:
+// content.checks = { "Marca": "unreachable", "Sporza": "nothing_new" }.
+async function autoOutletChecks(editionDate, content) {
+  const credited = new Set(content.credited || []);
+  const over = content.checks && typeof content.checks === "object" ? content.checks : {};
+  let digest = {};
+  try {
+    const r = await q("select payload from accumulatedfatigue.digest_runs where run_day = $1", [editionDate]);
+    digest = r.rows[0]?.payload?.outlets ?? {};
+  } catch { /* no digest saved: every outlet falls back to "no check reported" */ }
+  for (const name of OUTLET_NAMES) {
+    let status;
+    let note;
+    const o = over[name];
+    const oStatus = typeof o === "string" ? o : o?.status;
+    if (credited.has(name)) { status = "credited"; note = "credited in today's email"; }
+    else if (oStatus === "nothing_new") { status = "nothing_new"; note = (typeof o === "object" && o.note) || "feed failed, search found nothing new"; }
+    else if (oStatus === "unreachable") { status = "unreachable"; note = (typeof o === "object" && o.note) || "feed, search and page all failed"; }
+    else if (digest[name]?.ok) { status = "nothing_new"; note = digest[name].items ? "feed had items, none used" : "nothing in the last 24 hours (feed)"; }
+    else { status = "unreachable"; note = digest[name] ? `feed failed (${digest[name].error}), no other check reported` : "no check reported"; }
+    await q("insert into accumulatedfatigue.outlet_checks (edition_date, outlet_name, status, note) values ($1, $2, $3, $4)", [editionDate, name, status, note.slice(0, 300)]);
+  }
+}
+
+async function digestRoute(req, res, url) {
+  if (!hasSecret(req, "x-send-secret", "SEND_SECRET")) return send(res, 401, { error: "unauthorized" });
+  const hours = Math.min(72, Math.max(1, Number(url.searchParams.get("hours")) || 24));
+  const run = await runDigest(pool, { hours });
+  const day = new Date().toISOString().slice(0, 10);
+  try {
+    await q(
+      `insert into accumulatedfatigue.digest_runs (run_day, payload) values ($1, $2)
+       on conflict (run_day) do update set payload = excluded.payload, created_at = now()`,
+      [day, JSON.stringify(digestSummary(run))],
+    );
+  } catch (e) {
+    console.error("saving digest failed:", e.message);
+  }
+  const { rows: credits } = await q(
+    "select outlet_name, count(*)::int as credits from accumulatedfatigue.link_credits where edition_date >= current_date - 14 group by 1 order by 2 asc",
+  );
+  if (url.searchParams.get("debug") === "1") {
+    return send(res, 200, {
+      generated_at: run.generated_at,
+      outlets: run.results.map((r) => ({ name: r.name, status: r.status, feed: r.feed, parsed: r.parsed, items_in_window: r.items.length, error: r.error, attempts: r.attempts })),
+    });
+  }
+  if (url.searchParams.get("format") === "json") return send(res, 200, { ...run, credits });
+  return send(res, 200, formatDigest(run, credits), { "Content-Type": "text/plain; charset=utf-8" });
+}
+
+// View or correct the feed list without redeploying.
+// POST {"outlet": "Sporza", "urls": ["https://..."], "use_filter": false} or {"outlet": "Sporza", "reset": true}
+async function digestFeedsRoute(req, res) {
+  if (!hasSecret(req, "x-send-secret", "SEND_SECRET")) return send(res, 401, { error: "unauthorized" });
+  if (req.method === "GET") {
+    const { rows } = await q("select outlet_name, urls, use_filter from accumulatedfatigue.digest_feeds");
+    const over = new Map(rows.map((r) => [r.outlet_name, r]));
+    return send(res, 200, DEFAULT_FEEDS.map(([name, urls, filter]) => {
+      const o = over.get(name);
+      return { outlet: name, source: o ? "override" : "default", urls: o ? o.urls : urls, use_filter: o ? o.use_filter : !!filter };
+    }));
+  }
+  const b = parseJson(await readBody(req));
+  if (!b || !OUTLET_NAMES.includes(b.outlet)) return send(res, 400, { error: "outlet must be one of the allowed outlet names" });
+  if (b.reset) {
+    await q("delete from accumulatedfatigue.digest_feeds where outlet_name = $1", [b.outlet]);
+    return send(res, 200, { ok: true, reset: b.outlet });
+  }
+  const urls = Array.isArray(b.urls) ? b.urls.map(String) : [];
+  if (!urls.length || urls.length > 8 || !urls.every(isSafeUrl)) return send(res, 400, { error: "urls must be 1 to 8 public http(s) addresses" });
+  await q(
+    `insert into accumulatedfatigue.digest_feeds (outlet_name, urls, use_filter) values ($1, $2, $3)
+     on conflict (outlet_name) do update set urls = excluded.urls, use_filter = excluded.use_filter, updated_at = now()`,
+    [b.outlet, urls, !!b.use_filter],
+  );
+  return send(res, 200, { ok: true, outlet: b.outlet, urls });
+}
+
+// Preview: builds the email from content without sending anything.
+async function renderEmailRoute(req, res) {
+  if (!hasSecret(req, "x-send-secret", "SEND_SECRET")) return send(res, 401, { error: "unauthorized" });
+  const b = parseJson(await readBody(req));
+  if (b === undefined) return send(res, 400, { error: "invalid_json" });
+  const r = renderEmail(b?.content ?? b, { date: b?.date ?? null });
+  return send(res, r.errors.length ? 422 : 200, { ok: !r.errors.length, errors: r.errors, warnings: r.warnings, subject: r.subject, ...(b?.include_html ? { html: r.html } : {}) });
 }
 
 async function postBlueskyRoute(req, res) {
@@ -725,6 +830,9 @@ const routes = {
   "/functions/v1/send-newsletter": { POST: sendNewsletter },
   "/rest/v1/rpc/get_newsletter_stats": { POST: stats, GET: stats },
   "/api/credit-balance": { GET: creditBalance },
+  "/api/digest": { GET: digestRoute },
+  "/api/digest-feeds": { GET: digestFeedsRoute, POST: digestFeedsRoute },
+  "/api/render-email": { POST: renderEmailRoute },
   "/api/outlet-checks": { POST: outletChecks },
   "/api/x-scoops": { POST: xScoop },
   "/api/send-status": { GET: sendStatus },
@@ -755,6 +863,7 @@ const server = http.createServer(async (req, res) => {
 async function migrate() {
   const sql = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "schema.sql"), "utf8");
   await pool.query(sql);
+  await ensureDigestTables(pool);
   console.log("schema ready");
 }
 
